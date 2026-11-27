@@ -159,24 +159,49 @@ const forwardedClientOrigin = (req) => {
   return config.clientUrls.includes(origin) ? origin : '';
 };
 
+const refererClientOrigin = (req) => {
+  const referer = req.get('referer');
+  if (!referer) return '';
+  try {
+    const origin = new URL(referer).origin.replace(/\/$/, '');
+    return config.clientUrls.includes(origin) ? origin : '';
+  } catch {
+    return '';
+  }
+};
+
+const resolveClientOrigin = (req) =>
+  forwardedClientOrigin(req) ||
+  refererClientOrigin(req) ||
+  config.clientUrls[0] ||
+  'http://localhost:3000';
+
 const apiOrigin = (req) =>
   config.publicApiUrl ||
   forwardedClientOrigin(req) ||
+  refererClientOrigin(req) ||
+  config.clientUrls[0] ||
   `${req.protocol}://${req.get('host')}`;
 
 const redirectWithError = (res, origin, code) =>
   res.redirect(`${origin}/login?error=${encodeURIComponent(code)}`);
 
 router.get('/google', (req, res) => {
-  const clientOrigin = config.clientUrls[0] || 'http://localhost:3000';
+  const clientOrigin = resolveClientOrigin(req);
 
   if (!config.google.enabled) {
     return redirectWithError(res, clientOrigin, 'google_not_configured');
   }
 
   const redirectPath = safeInternalPath(req.query.redirect, '/');
+  const redirectUri = `${apiOrigin(req)}/api/auth/google/callback`;
   const state = jwt.sign(
-    { redirect: redirectPath, nonce: Math.random().toString(36).slice(2) },
+    {
+      redirect: redirectPath,
+      clientOrigin,
+      redirectUri,
+      nonce: Math.random().toString(36).slice(2),
+    },
     config.jwtSecret,
     { expiresIn: '10m' },
   );
@@ -191,7 +216,7 @@ router.get('/google', (req, res) => {
 
   const params = new URLSearchParams({
     client_id: config.google.clientId,
-    redirect_uri: `${apiOrigin(req)}/api/auth/google/callback`,
+    redirect_uri: redirectUri,
     response_type: 'code',
     scope: 'openid email profile',
     access_type: 'online',
@@ -206,7 +231,7 @@ router.get('/google', (req, res) => {
 router.get(
   '/google/callback',
   asyncHandler(async (req, res) => {
-    const clientOrigin = config.clientUrls[0] || 'http://localhost:3000';
+    let clientOrigin = resolveClientOrigin(req);
     const { code, state } = req.query;
     const cookieState = req.cookies?.[oauthStateCookie];
 
@@ -225,9 +250,16 @@ router.get(
     }
 
     let redirectPath = '/';
+    let redirectUri = `${apiOrigin(req)}/api/auth/google/callback`;
     try {
       const decoded = jwt.verify(state, config.jwtSecret);
       redirectPath = safeInternalPath(decoded.redirect, '/');
+      if (typeof decoded.clientOrigin === 'string' && config.clientUrls.includes(decoded.clientOrigin)) {
+        clientOrigin = decoded.clientOrigin;
+      }
+      if (typeof decoded.redirectUri === 'string') {
+        redirectUri = decoded.redirectUri;
+      }
     } catch {
       return redirectWithError(res, clientOrigin, 'google_state_expired');
     }
@@ -236,7 +268,7 @@ router.get(
       const client = googleClient();
       const { tokens } = await client.getToken({
         code,
-        redirect_uri: `${apiOrigin(req)}/api/auth/google/callback`,
+        redirect_uri: redirectUri,
       });
       if (!tokens.id_token) throw new Error('Google did not return an ID token.');
 
